@@ -43,8 +43,8 @@ EOF
 
 cp wg-monitor ipk/data/usr/sbin/wg-monitor
 cp init.d/wg-monitor ipk/data/etc/init.d/wg-monitor
-cp ../control/postinst ipk/control/postinst
-cp ../control/prerm ipk/control/prerm
+cp control/postinst ipk/control/postinst
+cp control/prerm ipk/control/prerm
 chmod +x ipk/data/usr/sbin/wg-monitor
 chmod +x ipk/data/etc/init.d/wg-monitor
 chmod +x ipk/control/postinst
