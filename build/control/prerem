@@ -1,0 +1,3 @@
+#!/bin/sh
+service wg-monitor stop
+service wg-monitor disable
