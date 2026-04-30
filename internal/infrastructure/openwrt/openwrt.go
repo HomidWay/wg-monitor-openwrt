@@ -1,28 +1,33 @@
 package openwrt
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"os/exec"
-	"regexp"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
+	"wg-monitor/internal/infrastructure/logger"
 	"wg-monitor/internal/infrastructure/models"
+
+	"golang.org/x/net/icmp"
+	"golang.org/x/net/ipv4"
 )
 
 var (
 	errWillNeverPing = errors.New("this interface will never ping due to it's configuration")
+	errTimeout       = errors.New("ping process timed out")
 )
 
-type OpenWRT struct{}
+type OpenWRT struct {
+	logger logger.Logger
+}
 
-func NewOpenWRT() OpenWRT {
-	return OpenWRT{}
+func NewOpenWRT(l logger.Logger) OpenWRT {
+	return OpenWRT{logger: l}
 }
 
 func (o *OpenWRT) ListInterfaces() ([]models.NetworkInterfaceModel, error) {
@@ -38,25 +43,42 @@ func (o *OpenWRT) ListInterfaces() ([]models.NetworkInterfaceModel, error) {
 
 	interfaces := make([]models.NetworkInterfaceModel, 0, len(interfaceStrings))
 
-	for _, iface := range interfaceStrings {
-		if iface == "" {
+	for _, ifaceStr := range interfaceStrings {
+		if ifaceStr == "" {
 			continue
 		}
 
-		parts := strings.Split(iface, ".")
+		parts := strings.Split(ifaceStr, ".")
 		if len(parts) < 3 {
 			continue
 		}
 
 		name := parts[2]
 
-		interfaces = append(interfaces, models.NetworkInterfaceModel{Name: name, CommandName: iface})
+		iface := models.NetworkInterfaceModel{Name: name, CommandName: ifaceStr}
+
+		iFaceStatus, err := o.getInterfaceData(iface)
+		if err != nil {
+			o.logger.Warning(fmt.Sprintf("failed to get data for %s with error: %s", iface.Name, err.Error()))
+			continue
+		}
+
+		gateway := getIfaceIP(iface.Name)
+		if len(gateway) == 0 {
+			o.logger.Warning(fmt.Sprintf("failed to get gateway for %s gateway is empty", iface.Name))
+			continue
+		}
+
+		iface.Gateway = gateway
+		iface.Status = iFaceStatus
+
+		interfaces = append(interfaces, iface)
 	}
 
 	return interfaces, nil
 }
 
-func (o *OpenWRT) GetInterfaceData(iface models.NetworkInterfaceModel) (models.InterfaceStatusModel, error) {
+func (o *OpenWRT) getInterfaceData(iface models.NetworkInterfaceModel) (models.InterfaceStatusModel, error) {
 
 	cmd := exec.Command("ubus", "call", iface.CommandName, "status")
 
@@ -73,140 +95,29 @@ func (o *OpenWRT) GetInterfaceData(iface models.NetworkInterfaceModel) (models.I
 	return status, nil
 }
 
-func (o *OpenWRT) PingViaIface(ctx context.Context, iface models.NetworkInterfaceModel, host string, interval int) (<-chan models.PingResultModel, error) {
-	resultChan := make(chan models.PingResultModel)
-
-	go func() {
-		defer close(resultChan)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-
-			err := o.runPingLoop(ctx, iface, host, interval, resultChan)
-			if err != nil {
-				if errors.Is(err, errWillNeverPing) {
-					fmt.Printf("skipping: %s reason: %s\n", iface.Name, err)
-					return
-				}
-				fmt.Println("ping loop error:", err)
-			}
-
-			fmt.Println("interface", iface.Name, "ping process exited, restarting")
-
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-			}
-		}
-	}()
-
-	return resultChan, nil
-}
-
-func (o *OpenWRT) runPingLoop(ctx context.Context, iface models.NetworkInterfaceModel, host string, interval int, resultChan chan<- models.PingResultModel) error {
-	pingCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	cmd := exec.CommandContext(pingCtx, "ping", "-I", iface.Name, "-i", strconv.Itoa(interval), host)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start failed: %w", err)
+func (o *OpenWRT) PingViaIface(ctx context.Context, iface models.NetworkInterfaceModel, host string) models.PingResultModel {
+	type result struct {
+		lat time.Duration
+		err error
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	pingSeen := make(chan models.PingResultModel, 1)
-
-	finished := make(chan struct{})
-	willNeverFinish := make(chan struct{})
-
+	ch := make(chan result, 1)
 	go func() {
-		defer wg.Done()
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := scanner.Text()
-			pingTime, err := parsePingTime(line)
-			if err != nil {
-				select {
-				case pingSeen <- models.PingResultModel{Success: false, Error: fmt.Errorf("parse error: %v", err), ResultText: line}:
-				default:
-				}
-				continue
-			}
-			select {
-			case pingSeen <- models.PingResultModel{Success: true, ResponseTime: pingTime, ResultText: line}:
-			default:
-			}
-		}
-		cancel()
-	}()
-
-	go func() {
-		defer wg.Done()
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			line := scanner.Text()
-
-			if line == "ping: sendto: Required key not available" {
-				willNeverFinish <- struct{}{}
-			}
-
-			select {
-			case pingSeen <- models.PingResultModel{Success: false, Error: fmt.Errorf("ping error: %s", line), ResultText: line}:
-			default:
-			}
-		}
-		cancel()
-	}()
-
-	ticker := time.NewTicker(time.Duration(interval) * time.Second)
-	defer ticker.Stop()
-
-	go func() {
-		for {
-			select {
-			case <-pingCtx.Done():
-				return
-			case <-ticker.C:
-				select {
-				case pingResult := <-pingSeen:
-					resultChan <- pingResult
-				default:
-					resultChan <- models.PingResultModel{
-						Success:    false,
-						Error:      fmt.Errorf("no ping result received within interval"),
-						ResultText: "Timeout",
-					}
-				}
-			}
-		}
-	}()
-
-	go func() {
-		wg.Wait()
-		cmd.Wait()
-
-		finished <- struct{}{}
+		lat, err := pingViaIface(iface.Gateway, host)
+		ch <- result{lat, err}
 	}()
 
 	select {
-	case <-finished:
-		return nil
-	case <-willNeverFinish:
-		cancel()
-		return errWillNeverPing
+	case r := <-ch:
+		if r.err != nil {
+			o.logger.Error("ping error: %v", r.err)
+			return models.PingResultModel{Success: false, Error: r.err, ResultText: r.err.Error()}
+		}
+		return models.PingResultModel{Success: true, ResponseTime: r.lat, ResultText: fmt.Sprintf("%s => %s", iface.Gateway, host)}
+	case <-time.After(5 * time.Second):
+		return models.PingResultModel{Success: false, Error: errTimeout, ResultText: "ping timed out"}
+	case <-ctx.Done():
+		return models.PingResultModel{Success: false, Error: ctx.Err(), ResultText: "ping cancelled"}
 	}
 }
 
@@ -220,17 +131,66 @@ func (o *OpenWRT) StartInterface(iface models.NetworkInterfaceModel) error {
 	return cmd.Run()
 }
 
-func parsePingTime(line string) (time.Duration, error) {
-	re := regexp.MustCompile(`time=(\d+\.?\d*)\s*ms`)
-	matches := re.FindStringSubmatch(line)
-	if len(matches) < 2 {
-		return 0, nil
-	}
+func pingViaIface(gateway string, host string) (time.Duration, error) {
 
-	ms, err := strconv.ParseFloat(matches[1], 64)
+	dst, err := net.ResolveIPAddr("ip4", host)
 	if err != nil {
 		return 0, err
 	}
 
-	return time.Duration(ms * 1e6), nil
+	conn, err := icmp.ListenPacket("ip4:icmp", gateway)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+
+	msg := icmp.Message{
+		Type: ipv4.ICMPTypeEcho,
+		Code: 0,
+		Body: &icmp.Echo{
+			ID:   os.Getpid() & 0xffff,
+			Seq:  1,
+			Data: []byte("ping"),
+		},
+	}
+	msgBytes, err := msg.Marshal(nil)
+	if err != nil {
+		return 0, err
+	}
+
+	start := time.Now()
+	if _, err := conn.WriteTo(msgBytes, dst); err != nil {
+		return 0, err
+	}
+
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	reply := make([]byte, 1500)
+	_, _, err = conn.ReadFrom(reply)
+	if err != nil {
+		return 0, fmt.Errorf("timeout: no reply")
+	}
+
+	return time.Since(start), nil
+}
+
+func getIfaceIP(name string) string {
+
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return ""
+	}
+
+	addrs, err := iface.Addrs()
+	if err != nil || len(addrs) == 0 {
+		return ""
+	}
+
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok {
+			if ip := ipnet.IP.To4(); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return ""
 }

@@ -2,14 +2,14 @@ package monitor
 
 import (
 	"context"
-	"fmt"
-	"reflect"
 	"runtime"
 	"sync"
 	"time"
 	"wg-monitor/internal/domain"
+	"wg-monitor/internal/infrastructure/logger"
 	"wg-monitor/internal/infrastructure/models"
 	"wg-monitor/internal/infrastructure/openwrt"
+	"wg-monitor/pkg/workerpool"
 )
 
 var maxWorkers = runtime.NumCPU() * 2
@@ -18,6 +18,7 @@ const maxFailCount = 12
 
 type Monitor struct {
 	openwrt openwrt.OpenWRT
+	logger  logger.Logger
 
 	failCount  map[string]int
 	restarting map[string]bool
@@ -25,14 +26,20 @@ type Monitor struct {
 	mu sync.Mutex
 }
 
+type pingTask struct {
+	iface domain.NetworkInterface
+	host  string
+}
+
 type processingTask struct {
 	iface domain.NetworkInterface
 	ping  domain.PingResult
 }
 
-func NewMonitor(openwrt openwrt.OpenWRT) Monitor {
+func NewMonitor(openwrt openwrt.OpenWRT, logger logger.Logger) Monitor {
 	return Monitor{
 		openwrt:    openwrt,
+		logger:     logger,
 		failCount:  make(map[string]int),
 		restarting: make(map[string]bool),
 	}
@@ -48,20 +55,16 @@ func (m *Monitor) Start(ctx context.Context) error {
 
 	for _, iface := range interfaces {
 
-		ifaceData, err := m.openwrt.GetInterfaceData(iface)
-		if err != nil {
-			return err
-		}
-
 		domainIface := domain.NewNetworkInterface(
 			iface.Name,
 			iface.CommandName,
-			ifaceData.Up,
-			ifaceData.Pending,
-			ifaceData.Available,
-			ifaceData.Autostart,
-			time.Duration(ifaceData.Uptime)*time.Second,
-			domain.NetworkInterfaceProtocol(ifaceData.Proto),
+			iface.Gateway,
+			iface.Status.Up,
+			iface.Status.Pending,
+			iface.Status.Available,
+			iface.Status.Autostart,
+			time.Duration(iface.Status.Uptime)*time.Second,
+			domain.NetworkInterfaceProtocol(iface.Status.Proto),
 		)
 
 		if !domainIface.Protocol().IsValid() || !domainIface.IsAvailable() {
@@ -69,177 +72,146 @@ func (m *Monitor) Start(ctx context.Context) error {
 		}
 
 		if !domainIface.IsUp() {
-			fmt.Printf("Interface %s was down, attempted to start it\n", domainIface.Name())
+			m.logger.Info("Interface %s was down, attempted to start it", domainIface.Name())
 			err := m.openwrt.StartInterface(iface)
 			if err != nil {
-				fmt.Printf("Error starting interface %s, it will be ignored: %v\n", domainIface.Name(), err)
-			} else {
-				fmt.Printf("Interface %s started successfully\n", domainIface.Name())
-			}
+				m.logger.Error("Error starting interface %s, it will be ignored: %v", domainIface.Name(), err)
 
+			} else {
+				m.logger.Info("Interface %s started successfully", domainIface.Name())
+			}
 		}
+
+		m.logger.Info("Monitoring interface: %s (Protocol: %s, Gateway: %s)", domainIface.Name(), domainIface.Protocol(), domainIface.Gateway())
 
 		activeInterfaces = append(activeInterfaces, domainIface)
 	}
 
-	pingResults := make([]<-chan processingTask, len(activeInterfaces))
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
 
-	for i, iface := range activeInterfaces {
+	tickerBroadcast := make(chan struct{}, len(activeInterfaces))
 
-		ifaceModel := models.NetworkInterfaceModel{Name: iface.Name(), CommandName: iface.CommandName()}
+	go func() {
+		for {
+			select {
+			case <-ticker.C:
+				for range activeInterfaces {
+					select {
+					case tickerBroadcast <- struct{}{}:
+					default:
+					}
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
-		resultsChan, err := m.openwrt.PingViaIface(ctx, ifaceModel, "8.8.8.8", 5)
-		if err != nil {
-			return err
+	wp := workerpool.New(maxWorkers, m.process)
+
+	for _, iface := range activeInterfaces {
+
+		ifaceModel := models.NetworkInterfaceModel{
+			Name:        iface.Name(),
+			CommandName: iface.CommandName(),
+			Gateway:     iface.Gateway(),
+			Status: models.InterfaceStatusModel{
+				Up:        iface.IsUp(),
+				Pending:   iface.IsPending(),
+				Available: iface.IsAvailable(),
+				Autostart: iface.IsAutostart(),
+				Uptime:    int(iface.Uptime().Seconds()),
+				Proto:     string(iface.Protocol()),
+			},
 		}
 
-		output := make(chan processingTask)
-
-		go func(iface domain.NetworkInterface, results <-chan models.PingResultModel, output chan<- processingTask) {
-			defer close(output)
-			for pingResult := range results {
-				output <- processingTask{iface: iface, ping: domain.NewPingResult(pingResult.Success, pingResult.ResponseTime, pingResult.ResultText, pingResult.Error)}
+		go func(iface domain.NetworkInterface) {
+			for {
+				select {
+				case <-tickerBroadcast:
+					result := m.openwrt.PingViaIface(ctx, ifaceModel, "8.8.8.8")
+					err := wp.Submit(processingTask{iface: iface, ping: domain.NewPingResult(result.Success, result.ResponseTime, result.ResultText, result.Error)})
+					if err != nil {
+						m.logger.Error("Failed to submit ping result for interface %s: %v", iface.Name(), err)
+					}
+				case <-ctx.Done():
+					return
+				}
 			}
-		}(iface, resultsChan, output)
-
-		pingResults[i] = output
+		}(iface)
 	}
 
-	combinedChan := fanIn(pingResults...)
-	workerChans := fanOut(combinedChan, maxWorkers)
-
-	var wg sync.WaitGroup
-
-	for _, ch := range workerChans {
-		wg.Add(1)
-		go func(c <-chan processingTask) {
-			defer wg.Done()
-			m.process(c)
-		}(ch)
+	select {
+	case err := <-wp.Wait():
+		m.logger.Info("All workers completed: %v", err)
+	case <-ctx.Done():
+		wp.Close()
+		m.logger.Info("Context cancelled, shutting down workers...")
 	}
 
-	wg.Wait()
-
-	fmt.Println("Monitoring stopped")
+	m.logger.Info("Monitoring stopped")
 
 	return nil
 }
 
-func (m *Monitor) process(input <-chan processingTask) {
-	for task := range input {
-		name := task.iface.Name()
+func (m *Monitor) process(task processingTask) {
 
-		if task.ping.Success() {
+	m.logger.Debug("Processing ping result for interface %s: success=%t, responseTime=%v, resultText=%s, error=%v",
+		task.iface.Name(), task.ping.Success(), task.ping.ResponseTime(), task.ping.ResultText(), task.ping.Error())
+
+	name := task.iface.Name()
+
+	if task.ping.Success() {
+		m.mu.Lock()
+		m.failCount[name] = 0
+		m.mu.Unlock()
+		return
+	}
+
+	m.mu.Lock()
+	if m.restarting[name] {
+		m.mu.Unlock()
+		return
+	}
+	m.failCount[name]++
+	count := m.failCount[name]
+	m.mu.Unlock()
+
+	m.logger.Warning("Interface %s has %d consecutive ping failures", name, count)
+
+	if count >= maxFailCount {
+		m.mu.Lock()
+		m.restarting[name] = true
+		m.mu.Unlock()
+
+		m.logger.Warning("Restarting interface %s due to %d consecutive ping failures", name, count)
+		modelIface := models.NetworkInterfaceModel{Name: name, CommandName: task.iface.CommandName()}
+
+		if err := m.openwrt.StopInterface(modelIface); err != nil {
+			m.logger.Error("Failed to stop interface %s: %v", name, err)
 			m.mu.Lock()
-			m.failCount[name] = 0
+			m.restarting[name] = false
 			m.mu.Unlock()
-			continue
+			return
+		}
+
+		time.Sleep(5 * time.Second)
+
+		if err := m.openwrt.StartInterface(modelIface); err != nil {
+			m.logger.Error("Failed to start interface %s: %v", name, err)
+			m.mu.Lock()
+			m.restarting[name] = false
+			m.mu.Unlock()
+			return
 		}
 
 		m.mu.Lock()
-		if m.restarting[name] {
-			m.mu.Unlock()
-			continue
-		}
-		m.failCount[name]++
-		count := m.failCount[name]
+		m.failCount[name] = 0
+		m.restarting[name] = false
 		m.mu.Unlock()
 
-		fmt.Printf("Interface %s has %d consecutive ping failures\n", name, count)
-
-		if count >= maxFailCount {
-			m.mu.Lock()
-			m.restarting[name] = true
-			m.mu.Unlock()
-
-			fmt.Println("Restarting interface", name, "due to", count, "consecutive ping failures")
-			modelIface := models.NetworkInterfaceModel{Name: name, CommandName: task.iface.CommandName()}
-
-			if err := m.openwrt.StopInterface(modelIface); err != nil {
-				fmt.Println("Failed to stop interface:", err)
-				m.mu.Lock()
-				m.restarting[name] = false
-				m.mu.Unlock()
-				continue
-			}
-
-			time.Sleep(5 * time.Second)
-
-			if err := m.openwrt.StartInterface(modelIface); err != nil {
-				fmt.Println("Failed to start interface:", err)
-				m.mu.Lock()
-				m.restarting[name] = false
-				m.mu.Unlock()
-				continue
-			}
-
-			m.mu.Lock()
-			m.failCount[name] = 0
-			m.restarting[name] = false
-			m.mu.Unlock()
-
-			fmt.Printf("Interface %s restarted successfully\n", name)
-		}
-	}
-}
-
-func fanIn(inputs ...<-chan processingTask) <-chan processingTask {
-	out := make(chan processingTask)
-
-	var wg sync.WaitGroup
-
-	for _, ch := range inputs {
-		wg.Add(1)
-		go func(c <-chan processingTask) {
-			defer wg.Done()
-			for task := range c {
-				out <- task
-			}
-		}(ch)
+		m.logger.Info("Interface %s restarted successfully", name)
 	}
 
-	go func() {
-		wg.Wait()
-		close(out)
-	}()
-
-	return out
-}
-
-func fanOut(input <-chan processingTask, numWorkers int) []<-chan processingTask {
-	outputs := make([]chan processingTask, numWorkers)
-
-	for i := range outputs {
-		outputs[i] = make(chan processingTask)
-	}
-
-	cases := make([]reflect.SelectCase, numWorkers)
-	for i, ch := range outputs {
-		cases[i] = reflect.SelectCase{
-			Dir:  reflect.SelectSend,
-			Chan: reflect.ValueOf(ch),
-		}
-	}
-
-	go func() {
-		defer func() {
-			for _, ch := range outputs {
-				close(ch)
-			}
-		}()
-
-		for task := range input {
-			for i := range cases {
-				cases[i].Send = reflect.ValueOf(task)
-			}
-
-			reflect.Select(cases)
-		}
-	}()
-
-	ret := make([]<-chan processingTask, numWorkers)
-	for i := range outputs {
-		ret[i] = outputs[i]
-	}
-	return ret
 }

@@ -21,6 +21,7 @@ func (np NetworkInterfaceProtocol) IsValid() bool {
 type NetworkInterface struct {
 	name        string
 	commandName string
+	gateway     string
 	isUp        bool
 	isPending   bool
 	isAvailable bool
@@ -29,8 +30,8 @@ type NetworkInterface struct {
 	protocol    NetworkInterfaceProtocol
 }
 
-func NewNetworkInterface(name string, commandName string, isUp bool, isPending bool, isAvailable bool, isAutostart bool, uptime time.Duration, protocol NetworkInterfaceProtocol) NetworkInterface {
-	return NetworkInterface{name: name, commandName: commandName, isUp: isUp, isPending: isPending, isAvailable: isAvailable, isAutostart: isAutostart, uptime: uptime, protocol: protocol}
+func NewNetworkInterface(name string, commandName string, gateway string, isUp bool, isPending bool, isAvailable bool, isAutostart bool, uptime time.Duration, protocol NetworkInterfaceProtocol) NetworkInterface {
+	return NetworkInterface{name: name, commandName: commandName, gateway: gateway, isUp: isUp, isPending: isPending, isAvailable: isAvailable, isAutostart: isAutostart, uptime: uptime, protocol: protocol}
 }
 
 func (ni *NetworkInterface) Name() string {
@@ -39,6 +40,10 @@ func (ni *NetworkInterface) Name() string {
 
 func (ni *NetworkInterface) CommandName() string {
 	return ni.commandName
+}
+
+func (ni *NetworkInterface) Gateway() string {
+	return ni.gateway
 }
 
 func (ni *NetworkInterface) IsUp() bool {

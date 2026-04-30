@@ -1,0 +1,3 @@
+#!/bin/sh
+service wg-monitor enable
+service wg-monitor start

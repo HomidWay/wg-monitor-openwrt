@@ -5,6 +5,8 @@ import "time"
 type NetworkInterfaceModel struct {
 	Name        string
 	CommandName string
+	Gateway     string
+	Status      InterfaceStatusModel
 }
 
 type InterfaceStatusModel struct {
