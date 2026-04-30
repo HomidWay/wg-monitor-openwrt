@@ -6,7 +6,7 @@ import (
 )
 
 func main() {
-	logLevel := logger.LogLevelWarning
+	logLevel := logger.LogLevelDebug
 
 	syslogWriter := logger.NewStdLogger(logLevel)
 	openwrtLogger, err := logger.NewOpenwrtLogger("wg-monitor", logLevel)

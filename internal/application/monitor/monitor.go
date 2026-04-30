@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"time"
@@ -24,11 +25,6 @@ type Monitor struct {
 	restarting map[string]bool
 
 	mu sync.Mutex
-}
-
-type pingTask struct {
-	iface domain.NetworkInterface
-	host  string
 }
 
 type processingTask struct {
@@ -131,6 +127,12 @@ func (m *Monitor) Start(ctx context.Context) error {
 				select {
 				case <-tickerBroadcast:
 					result := m.openwrt.PingViaIface(ctx, ifaceModel, "8.8.8.8")
+
+					if errors.Is(result.Error, openwrt.ErrWillNeverPing) {
+						m.logger.Warning("Interface %s cannot ping the target host due to configuration issues. Skipping further monitoring.", iface.Name())
+						return
+					}
+
 					err := wp.Submit(processingTask{iface: iface, ping: domain.NewPingResult(result.Success, result.ResponseTime, result.ResultText, result.Error)})
 					if err != nil {
 						m.logger.Error("Failed to submit ping result for interface %s: %v", iface.Name(), err)
@@ -213,5 +215,4 @@ func (m *Monitor) process(task processingTask) {
 
 		m.logger.Info("Interface %s restarted successfully", name)
 	}
-
 }

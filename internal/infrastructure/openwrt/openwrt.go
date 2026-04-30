@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"time"
 	"wg-monitor/internal/infrastructure/logger"
 	"wg-monitor/internal/infrastructure/models"
@@ -18,9 +19,11 @@ import (
 )
 
 var (
-	errWillNeverPing = errors.New("this interface will never ping due to it's configuration")
+	ErrWillNeverPing = errors.New("this interface will never ping due to it's configuration")
 	errTimeout       = errors.New("ping process timed out")
 )
+
+var pingSeq uint32
 
 type OpenWRT struct {
 	logger logger.Logger
@@ -103,14 +106,14 @@ func (o *OpenWRT) PingViaIface(ctx context.Context, iface models.NetworkInterfac
 
 	ch := make(chan result, 1)
 	go func() {
-		lat, err := pingViaIface(iface.Gateway, host)
+		lat, err := pingViaIface(iface.Name, host, time.Second*5)
 		ch <- result{lat, err}
 	}()
 
 	select {
 	case r := <-ch:
 		if r.err != nil {
-			o.logger.Error("ping error: %v", r.err)
+			o.logger.Error("ping error on %s: %v", iface.Name, r.err)
 			return models.PingResultModel{Success: false, Error: r.err, ResultText: r.err.Error()}
 		}
 		return models.PingResultModel{Success: true, ResponseTime: r.lat, ResultText: fmt.Sprintf("%s => %s", iface.Gateway, host)}
@@ -131,46 +134,94 @@ func (o *OpenWRT) StartInterface(iface models.NetworkInterfaceModel) error {
 	return cmd.Run()
 }
 
-func pingViaIface(gateway string, host string) (time.Duration, error) {
-
+func pingViaIface(ifaceName string, host string, timeout time.Duration) (time.Duration, error) {
 	dst, err := net.ResolveIPAddr("ip4", host)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("resolve host: %w", err)
 	}
 
-	conn, err := icmp.ListenPacket("ip4:icmp", gateway)
+	ifi, err := net.InterfaceByName(ifaceName)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("interface not found: %w", err)
 	}
-	defer conn.Close()
+
+	pc, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
+	if err != nil {
+		return 0, fmt.Errorf("listen: %w", err)
+	}
+	defer pc.Close()
+
+	p := ipv4.NewPacketConn(pc)
+
+	if err := p.SetControlMessage(ipv4.FlagInterface, true); err != nil {
+		return 0, fmt.Errorf("set control message: %w", err)
+	}
+
+	id := os.Getpid() & 0xffff
+	seq := int(atomic.AddUint32(&pingSeq, 1)) & 0xffff
 
 	msg := icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Code: 0,
 		Body: &icmp.Echo{
-			ID:   os.Getpid() & 0xffff,
-			Seq:  1,
-			Data: []byte("ping"),
+			ID:   id,
+			Seq:  seq,
+			Data: []byte("wg-monitor"),
 		},
 	}
 	msgBytes, err := msg.Marshal(nil)
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("marshal: %w", err)
+	}
+
+	cm := ipv4.ControlMessage{
+		IfIndex: ifi.Index,
 	}
 
 	start := time.Now()
-	if _, err := conn.WriteTo(msgBytes, dst); err != nil {
-		return 0, err
-	}
 
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	reply := make([]byte, 1500)
-	_, _, err = conn.ReadFrom(reply)
+	_, err = p.WriteTo(msgBytes, &cm, dst)
 	if err != nil {
-		return 0, fmt.Errorf("timeout: no reply")
+		if strings.Contains(err.Error(), "required key not available") {
+			return 0, ErrWillNeverPing
+		}
+
+		return 0, fmt.Errorf("send: %w", err)
 	}
 
-	return time.Since(start), nil
+	p.SetReadDeadline(time.Now().Add(timeout))
+	reply := make([]byte, 1500)
+
+	for {
+		n, recvCm, peer, err := p.ReadFrom(reply)
+		if err != nil {
+			return 0, fmt.Errorf("timeout: no reply from %s", host)
+		}
+
+		if recvCm != nil && recvCm.IfIndex != ifi.Index {
+			continue
+		}
+
+		parsed, err := icmp.ParseMessage(1, reply[:n])
+		if err != nil {
+			continue
+		}
+
+		if parsed.Type != ipv4.ICMPTypeEchoReply {
+			continue
+		}
+
+		echo, ok := parsed.Body.(*icmp.Echo)
+		if !ok || echo.ID != id || echo.Seq != seq {
+			continue
+		}
+
+		if peer.String() != dst.String() {
+			continue
+		}
+
+		return time.Since(start), nil
+	}
 }
 
 func getIfaceIP(name string) string {
